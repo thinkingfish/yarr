@@ -20,6 +20,7 @@ var migrations = []func(*sql.Tx) error{
 	m10_add_item_medialinks,
 	m11_add_item_last_arrived,
 	m12_remove_feed_sizes,
+	m13_add_lists,
 }
 
 var maxVersion = int64(len(migrations))
@@ -343,5 +344,42 @@ func m11_add_item_last_arrived(tx *sql.Tx) error {
 
 func m12_remove_feed_sizes(tx *sql.Tx) error {
 	_, err := tx.Exec(`drop table if exists feed_sizes`)
+	return err
+}
+
+func m13_add_lists(tx *sql.Tx) error {
+	sql := `
+		create table if not exists lists (
+		 id                 integer primary key autoincrement,
+		 slug               text not null,
+		 title              text not null,
+		 git_url            text not null,
+		 git_ref            text not null default '',
+		 json_path          text not null default '',
+		 sync_interval_sec  integer not null default 900,
+		 last_sync_at       datetime,
+		 last_sync_error    text
+		);
+		create unique index if not exists idx_list_slug on lists(slug);
+
+		alter table feeds   add column list_id references lists(id) on delete cascade;
+		alter table folders add column list_id references lists(id) on delete cascade;
+
+		drop index if exists idx_feed_feed_link;
+		drop index if exists idx_folder_title;
+
+		create unique index if not exists idx_feed_legacy_feed_link
+		  on feeds(feed_link) where list_id is null;
+		create unique index if not exists idx_feed_list_feed_link
+		  on feeds(list_id, feed_link) where list_id is not null;
+		create unique index if not exists idx_folder_legacy_title
+		  on folders(title) where list_id is null;
+		create unique index if not exists idx_folder_list_title
+		  on folders(list_id, title) where list_id is not null;
+
+		create index if not exists idx_feed_list_id   on feeds(list_id);
+		create index if not exists idx_folder_list_id on folders(list_id);
+	`
+	_, err := tx.Exec(sql)
 	return err
 }
