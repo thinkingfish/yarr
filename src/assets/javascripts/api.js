@@ -18,9 +18,7 @@
     })
   }
 
-  var json = function(res) {
-    return res.json()
-  }
+  var json = function(res) { return res.json() }
 
   var param = function(query) {
     if (!query) return ''
@@ -29,59 +27,53 @@
     }).join('&')
   }
 
+  var listBase = function(slug) {
+    return './api/lists/' + encodeURIComponent(slug)
+  }
+
   window.api = {
-    feeds: {
+    lists: {
       list: function() {
-        return api('get', './api/feeds').then(json)
+        return api('get', './api/lists').then(json)
       },
-      create: function(data) {
-        return api('post', './api/feeds', data).then(json)
+      get: function(slug) {
+        return api('get', listBase(slug)).then(json)
       },
-      update: function(id, data) {
-        return api('put', './api/feeds/' + id, data)
+      sync: function(slug) {
+        return api('post', listBase(slug) + '/sync')
       },
-      delete: function(id) {
-        return api('delete', './api/feeds/' + id)
+      folders: function(slug) {
+        return api('get', listBase(slug) + '/folders').then(json)
       },
-      list_items: function(id) {
-        return api('get', './api/feeds/' + id + '/items').then(json)
+      feeds: function(slug) {
+        return api('get', listBase(slug) + '/feeds').then(json)
       },
-      refresh: function() {
-        return api('post', './api/feeds/refresh')
+      feed_errors: function(slug) {
+        return api('get', listBase(slug) + '/feeds/errors').then(json)
       },
-      list_errors: function() {
-        return api('get', './api/feeds/errors').then(json)
+      stats: function(slug) {
+        return api('get', listBase(slug) + '/stats').then(json)
       },
-    },
-    folders: {
-      list: function() {
-        return api('get', './api/folders').then(json)
+      items: function(slug, query) {
+        return api('get', listBase(slug) + '/items' + param(query)).then(json)
       },
-      create: function(data) {
-        return api('post', './api/folders', data).then(json)
+      mark_read: function(slug, query) {
+        return api('put', listBase(slug) + '/items' + param(query))
       },
-      update: function(id, data) {
-        return api('put', './api/folders/' + id, data)
-      },
-      delete: function(id) {
-        return api('delete', './api/folders/' + id)
-      },
-      list_items: function(id) {
-        return api('get', './api/folders/' + id + '/items').then(json)
-      }
     },
     items: {
       get: function(id) {
         return api('get', './api/items/' + id).then(json)
       },
-      list: function(query) {
-        return api('get', './api/items' + param(query)).then(json)
-      },
       update: function(id, data) {
         return api('put', './api/items/' + id, data)
       },
-      mark_read: function(query) {
-        return api('put', './api/items' + param(query))
+    },
+    folders: {
+      // Only the is_expanded UI state can be toggled — title and list
+      // membership are owned by the git source.
+      update: function(id, data) {
+        return api('put', './api/folders/' + id, data)
       },
     },
     settings: {
@@ -95,17 +87,11 @@
     status: function() {
       return api('get', './api/status').then(json)
     },
-    upload_opml: function(form) {
-      return xfetch('./opml/import', {
-        method: 'post',
-        body: new FormData(form),
-      })
-    },
     logout: function() {
       return api('post', './logout')
     },
     crawl: function(url) {
       return api('get', './page?url=' + encodeURIComponent(url)).then(json)
-    }
+    },
   }
 })()
