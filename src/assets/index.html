@@ -23,7 +23,13 @@
             <drag :width="feedListWidth" @resize="resizeFeedList"></drag>
             <div class="p-2 toolbar d-flex align-items-center">
                 <div class="icon mx-2">{% inline "anchor.svg" %}</div>
-                <div class="flex-grow-1"></div>
+                <select class="form-control form-control-sm flex-grow-1 mx-1"
+                        v-model="listSelected"
+                        v-if="lists.length > 1"
+                        :title="$t ? $t('list') : 'List'">
+                    <option v-for="l in lists" :value="l.slug">{{ l.title }}</option>
+                </select>
+                <span class="text-truncate mx-2 flex-grow-1" v-else-if="lists.length === 1">{{ lists[0].title }}</span>
                 <button class="toolbar-item ml-1"
                         :class="{active: filterSelected == 'unread'}"
                         :aria-pressed="filterSelected == 'unread'"
@@ -51,15 +57,15 @@
                         <span class="icon">{% inline "more-horizontal.svg" %}</span>
                     </template>
 
-                    <button class="dropdown-item" @click="showSettings('create')">
-                        <span class="icon mr-1">{% inline "plus.svg" %}</span>
-                        {{ $t('new_feed') }}
-                    </button>
-                    <div class="dropdown-divider"></div>
-                    <button class="dropdown-item" @click="fetchAllFeeds()">
+                    <button class="dropdown-item"
+                            @click="syncList()"
+                            :disabled="!listSelected || listSyncing">
                         <span class="icon mr-1">{% inline "rotate-cw.svg" %}</span>
-                        {{ $t('refresh_feeds') }}
+                        {{ $t ? $t('sync_list') : 'Sync list' }}
                     </button>
+                    <div class="dropdown-item text-muted small" style="cursor: default" v-if="listInfo">
+                        {{ listSyncStatusText() }}
+                    </div>
 
                     <div class="dropdown-divider"></div>
 
@@ -102,20 +108,8 @@
                         <button class="dropdown-item px-0" :aria-pressed="itemSortNewestFirst"  :class="{active: itemSortNewestFirst}"  @click.stop="itemSortNewestFirst=true">{{ $t('new') }}</button>
                         <button class="dropdown-item px-0" :aria-pressed="!itemSortNewestFirst" :class="{active: !itemSortNewestFirst}" @click.stop="itemSortNewestFirst=false">{{ $t('old') }}</button>
                     </div>
-                    <div class="dropdown-divider"></div>
-                    <header class="dropdown-header" role="heading" aria-level="2">{{ $t('subscriptions') }}</header>
-                    <form id="opml-import-form" enctype="multipart/form-data" tabindex="-1">
-                        <input type="file"
-                               id="opml-import"
-                               @change="importOPML"
-                               name="opml"
-                               style="opacity: 0; width: 1px; height: 0; position: absolute; z-index: -1;">
-                        <label class="dropdown-item mb-0 cursor-pointer" for="opml-import" @click.stop="">
-                            <span class="icon mr-1">{% inline "download.svg" %}</span>
-                            {{ $t('import') }}
-                        </label>
-                    </form>
-                    <a class="dropdown-item" href="./opml/export">
+                    <div class="dropdown-divider" v-if="listSelected"></div>
+                    <a class="dropdown-item" v-if="listSelected" :href="'./api/lists/' + listSelected + '/opml'">
                         <span class="icon mr-1">{% inline "upload.svg" %}</span>
                         {{ $t('export') }}
                     </a>
@@ -213,9 +207,6 @@
                 </button>
 
 
-                <button class="btn btn-link toolbar-item px-2 ml-2" v-if="!current.type" disabled>
-                    <span class="icon">{% inline "more-horizontal.svg" %}</span>
-                </button>
                 <dropdown class="settings-dropdown"
                           toggle-class="btn btn-link toolbar-item px-2 ml-2"
                           drop="right"
@@ -233,56 +224,6 @@
                         <span class="icon mr-1">{% inline "rss.svg" %}</span>
                         {{ $t('feed_link') }}
                     </a>
-                    <div class="dropdown-divider" v-if="current.feed.link || current.feed.feed_link"></div>
-                    <button class="dropdown-item" @click="renameFeed(current.feed)">
-                        <span class="icon mr-1">{% inline "edit.svg" %}</span>
-                        {{ $t('rename') }}
-                    </button>
-                    <button class="dropdown-item" @click="updateFeedLink(current.feed)" v-if="current.feed.feed_link">
-                        <span class="icon mr-1">{% inline "edit.svg" %}</span>
-                        {{ $t('change_link') }}
-                    </button>
-                    <div class="dropdown-divider"></div>
-                    <header class="dropdown-header" role="heading" aria-level="2">{{ $t('move_to') }}</header>
-                    <button class="dropdown-item"
-                        v-if="folder.id != current.feed.folder_id"
-                        v-for="folder in folders"
-                        @click="moveFeed(current.feed, folder)">
-                        <span class="icon mr-1">{% inline "folder.svg" %}</span>
-                        {{ folder.title }}
-                    </button>
-                    <button class="dropdown-item text-muted" @click="moveFeed(current.feed, null)" v-if="current.feed.folder_id">
-                        <span class="icon mr-1">{% inline "folder-minus.svg" %}</span>
-                        ──
-                    </button>
-                    <button class="dropdown-item text-muted" @click="moveFeedToNewFolder(current.feed)">
-                        <span class="icon mr-1">{% inline "folder-plus.svg" %}</span>
-                        {{ $t('new_folder') }}
-                    </button>
-                    <div class="dropdown-divider"></div>
-                    <button class="dropdown-item text-danger" @click.prevent="deleteFeed(current.feed)">
-                        <span class="icon mr-1">{% inline "trash.svg" %}</span>
-                        {{ $t('delete') }}
-                    </button>
-                </dropdown>
-                <dropdown class="settings-dropdown"
-                          toggle-class="btn btn-link toolbar-item px-2 ml-2"
-                          :title="$t('folder_settings')"
-                          drop="right"
-                          v-if="current.type == 'folder'">
-                    <template v-slot:button>
-                        <span class="icon">{% inline "more-horizontal.svg" %}</span>
-                    </template>
-                    <header class="dropdown-header" role="heading" aria-level="2">{{ current.folder.title }}</header>
-                    <button class="dropdown-item" @click="renameFolder(current.folder)">
-                        <span class="icon mr-1">{% inline "edit.svg" %}</span>
-                        {{ $t('rename') }}
-                    </button>
-                    <div class="dropdown-divider"></div>
-                    <button class="dropdown-item text-danger" @click="deleteFolder(current.folder)">
-                        <span class="icon mr-1">{% inline "trash.svg" %}</span>
-                        {{ $t('delete') }}
-                    </button>
                 </dropdown>
             </div>
             <div id="item-list-scroll" class="p-2 overflow-auto scroll-touch border-top flex-grow-1" v-scroll="loadMoreItems" ref="itemlist">
@@ -392,36 +333,7 @@
             <button class="btn btn-link outline-none float-right p-2 mr-n2 mt-n2" style="line-height: 1" @click="settings = ''">
                 <span class="icon">{% inline "x.svg" %}</span>
             </button>
-            <div v-if="settings=='create'">
-                <p class="cursor-default"><b>{{ $t('new_feed') }}</b></p>
-                <form action="" @submit.prevent="createFeed(event)" class="mt-4">
-                    <label for="feed-url">{{ $t('url') }}</label>
-                    <input id="feed-url" name="url" type="url" class="form-control" required autocomplete="off" :readonly="feedNewChoice.length > 0" placeholder="https://example.com/feed" v-focus>
-                    <label for="feed-folder" class="mt-3 d-block">
-                        {{ $t('folder') }}
-                        <a href="#" class="float-right text-decoration-none" @click.prevent="createNewFeedFolder()">{{ $t('new_folder') }}</a>
-                    </label>
-                    <select class="form-control" id="feed-folder" name="folder_id" ref="newFeedFolder">
-                        <option value="">---</option>
-                        <option :value="folder.id" v-for="folder in folders" :selected="folder.id === current.feed.folder_id || folder.id === current.folder.id">{{ folder.title }}</option>
-                    </select>
-                    <div class="mt-4" v-if="feedNewChoice.length">
-                        <p class="mb-2">
-                            {{ $t('multiple_feeds_found') }}
-                            <a href="#" class="float-right text-decoration-none" @click.prevent="resetFeedChoice()">{{ $t('cancel') }}</a>
-                        </p>
-                        <label class="selectgroup" v-for="choice in feedNewChoice">
-                            <input type="radio" name="feedToAdd" :value="choice.url" v-model="feedNewChoiceSelected">
-                            <div class="selectgroup-label">
-                                <div class="text-truncate">{{ choice.title }}</div>
-                                <div class="text-truncate" :class="{light: choice.title}">{{ choice.url }}</div>
-                            </div>
-                        </label>
-                    </div>
-                    <button class="btn btn-block btn-default mt-3" :class="{loading: loading.newfeed}" type="submit">{{ $t('add') }}</button>
-                </form>
-            </div>
-            <div v-else-if="settings=='shortcuts'">
+            <div v-if="settings=='shortcuts'">
                 <p class="cursor-default"><b>{{ $t('keyboard_shortcuts') }}</b></p>
 
                 <table class="table table-borderless table-sm table-compact m-0">

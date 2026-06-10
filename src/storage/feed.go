@@ -7,6 +7,7 @@ import (
 
 type Feed struct {
 	Id          int64   `json:"id"`
+	ListId      *int64  `json:"list_id"`
 	FolderId    *int64  `json:"folder_id"`
 	Title       string  `json:"title"`
 	Description string  `json:"description"`
@@ -21,9 +22,9 @@ func (s *Storage) CreateFeed(title, description, link, feedLink string, folderId
 		title = feedLink
 	}
 	row := s.db.QueryRow(`
-		insert into feeds (title, description, link, feed_link, folder_id) 
+		insert into feeds (title, description, link, feed_link, folder_id)
 		values (:title, :description, :link, :feed_link, :folder_id)
-		on conflict (feed_link) do update set folder_id = :folder_id
+		on conflict (feed_link) where list_id is null do update set folder_id = :folder_id
         returning id`,
 		sql.Named("title", title),
 		sql.Named("description", description),
@@ -46,6 +47,83 @@ func (s *Storage) CreateFeed(title, description, link, feedLink string, folderId
 		FeedLink:    feedLink,
 		FolderId:    folderId,
 	}
+}
+
+func (s *Storage) UpsertManagedFeed(listId int64, title, description, link, feedLink string, folderId *int64) *Feed {
+	if title == "" {
+		title = feedLink
+	}
+	row := s.db.QueryRow(`
+		insert into feeds (list_id, title, description, link, feed_link, folder_id)
+		values (:list_id, :title, :description, :link, :feed_link, :folder_id)
+		on conflict (list_id, feed_link) where list_id is not null do update set
+			title       = excluded.title,
+			description = excluded.description,
+			link        = excluded.link,
+			folder_id   = excluded.folder_id
+        returning id`,
+		sql.Named("list_id", listId),
+		sql.Named("title", title),
+		sql.Named("description", description),
+		sql.Named("link", link),
+		sql.Named("feed_link", feedLink),
+		sql.Named("folder_id", folderId),
+	)
+	var id int64
+	if err := row.Scan(&id); err != nil {
+		log.Print(err)
+		return nil
+	}
+	return &Feed{
+		Id:          id,
+		ListId:      &listId,
+		FolderId:    folderId,
+		Title:       title,
+		Description: description,
+		Link:        link,
+		FeedLink:    feedLink,
+	}
+}
+
+func (s *Storage) DeleteListFeedsExcept(listId int64, keepFeedLinks []string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`create temp table if not exists _keep_feeds (feed_link text primary key)`); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`delete from _keep_feeds`); err != nil {
+		return err
+	}
+	stmt, err := tx.Prepare(`insert or ignore into _keep_feeds(feed_link) values (?)`)
+	if err != nil {
+		return err
+	}
+	for _, fl := range keepFeedLinks {
+		if _, err = stmt.Exec(fl); err != nil {
+			stmt.Close()
+			return err
+		}
+	}
+	stmt.Close()
+	const doomed = `
+		select id from feeds
+		where list_id = :list_id
+		and feed_link not in (select feed_link from _keep_feeds)
+	`
+	for _, q := range []string{
+		`delete from items       where feed_id in (` + doomed + `)`,
+		`delete from http_states where feed_id in (` + doomed + `)`,
+		`delete from feed_errors where feed_id in (` + doomed + `)`,
+		`delete from feeds       where id      in (` + doomed + `)`,
+	} {
+		if _, err = tx.Exec(q, sql.Named("list_id", listId)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Storage) DeleteFeed(feedId int64) bool {
@@ -98,7 +176,7 @@ func (s *Storage) UpdateFeed(feedId int64, params UpdateFeedParams) (bool, error
 func (s *Storage) ListFeeds() []Feed {
 	result := make([]Feed, 0)
 	rows, err := s.db.Query(`
-		select id, folder_id, title, description, link, feed_link,
+		select id, list_id, folder_id, title, description, link, feed_link,
 		       ifnull(length(icon), 0) > 0 as has_icon
 		from feeds
 		order by title collate nocase
@@ -111,6 +189,7 @@ func (s *Storage) ListFeeds() []Feed {
 		var f Feed
 		err = rows.Scan(
 			&f.Id,
+			&f.ListId,
 			&f.FolderId,
 			&f.Title,
 			&f.Description,
@@ -127,10 +206,37 @@ func (s *Storage) ListFeeds() []Feed {
 	return result
 }
 
+func (s *Storage) ListFeedsByList(listId int64) []Feed {
+	result := make([]Feed, 0)
+	rows, err := s.db.Query(`
+		select id, list_id, folder_id, title, description, link, feed_link,
+		       ifnull(length(icon), 0) > 0 as has_icon
+		from feeds
+		where list_id = :list_id
+		order by title collate nocase
+	`, sql.Named("list_id", listId))
+	if err != nil {
+		log.Print(err)
+		return result
+	}
+	for rows.Next() {
+		var f Feed
+		if err = rows.Scan(
+			&f.Id, &f.ListId, &f.FolderId, &f.Title, &f.Description,
+			&f.Link, &f.FeedLink, &f.HasIcon,
+		); err != nil {
+			log.Print(err)
+			return result
+		}
+		result = append(result, f)
+	}
+	return result
+}
+
 func (s *Storage) ListFeedsMissingIcons() []Feed {
 	result := make([]Feed, 0)
 	rows, err := s.db.Query(`
-		select id, folder_id, title, description, link, feed_link
+		select id, list_id, folder_id, title, description, link, feed_link
 		from feeds
 		where icon is null
 	`)
@@ -142,6 +248,7 @@ func (s *Storage) ListFeedsMissingIcons() []Feed {
 		var f Feed
 		err = rows.Scan(
 			&f.Id,
+			&f.ListId,
 			&f.FolderId,
 			&f.Title,
 			&f.Description,
@@ -161,11 +268,11 @@ func (s *Storage) GetFeed(id int64) *Feed {
 	var f Feed
 	err := s.db.QueryRow(`
 		select
-			id, folder_id, title, link, feed_link,
+			id, list_id, folder_id, title, link, feed_link,
 			icon, ifnull(icon, '') != '' as has_icon
 		from feeds where id = :id
 	`, sql.Named("id", id)).Scan(
-		&f.Id, &f.FolderId, &f.Title, &f.Link, &f.FeedLink,
+		&f.Id, &f.ListId, &f.FolderId, &f.Title, &f.Link, &f.FeedLink,
 		&f.Icon, &f.HasIcon,
 	)
 	if err != nil {

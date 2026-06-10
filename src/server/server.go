@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/nkanaev/yarr/src/storage"
+	syncpkg "github.com/nkanaev/yarr/src/sync"
 	"github.com/nkanaev/yarr/src/worker"
 )
 
@@ -16,6 +17,7 @@ type Server struct {
 	Addr        string
 	db          *storage.Storage
 	worker      *worker.Worker
+	syncMgr     *syncpkg.Manager
 	cache       map[string]any
 	cache_mutex *sync.Mutex
 
@@ -37,6 +39,18 @@ func NewServer(db *storage.Storage, addr string) *Server {
 		cache:       make(map[string]any),
 		cache_mutex: &sync.Mutex{},
 	}
+}
+
+// SetSyncManager attaches a sync manager; the server uses it to serve list
+// metadata and to trigger on-demand syncs.
+func (s *Server) SetSyncManager(m *syncpkg.Manager) {
+	s.syncMgr = m
+}
+
+// Worker returns the feed refresh worker (used by the sync manager to
+// trigger item fetches after a list changes).
+func (s *Server) Worker() *worker.Worker {
+	return s.worker
 }
 
 func (h *Server) GetAddr() string {

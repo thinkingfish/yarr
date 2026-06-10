@@ -82,6 +82,7 @@ type Item struct {
 }
 
 type ItemFilter struct {
+	ListID   *int64
 	FolderID *int64
 	FeedID   *int64
 	Status   *ItemStatus
@@ -94,6 +95,7 @@ type ItemFilter struct {
 }
 
 type MarkFilter struct {
+	ListID   *int64
 	FolderID *int64
 	FeedID   *int64
 
@@ -174,6 +176,10 @@ func (s *Storage) CreateItems(items []Item) bool {
 func listQueryPredicate(filter ItemFilter, newestFirst bool) (string, []any) {
 	cond := make([]string, 0)
 	args := make([]any, 0)
+	if filter.ListID != nil {
+		cond = append(cond, "i.feed_id in (select id from feeds where list_id = :list_id)")
+		args = append(args, sql.Named("list_id", *filter.ListID))
+	}
 	if filter.FolderID != nil {
 		cond = append(cond, "i.feed_id in (select id from feeds where folder_id = :folder_id)")
 		args = append(args, sql.Named("folder_id", *filter.FolderID))
@@ -336,6 +342,7 @@ func (s *Storage) UpdateItemStatus(item_id int64, status ItemStatus) bool {
 
 func (s *Storage) MarkItemsRead(filter MarkFilter) bool {
 	predicate, args := listQueryPredicate(ItemFilter{
+		ListID:   filter.ListID,
 		FolderID: filter.FolderID,
 		FeedID:   filter.FeedID,
 		Before:   filter.Before,
@@ -358,15 +365,29 @@ type FeedStat struct {
 }
 
 func (s *Storage) FeedStats() []FeedStat {
+	return s.feedStats(nil)
+}
+
+func (s *Storage) FeedStatsByList(listId int64) []FeedStat {
+	return s.feedStats(&listId)
+}
+
+func (s *Storage) feedStats(listId *int64) []FeedStat {
 	result := make([]FeedStat, 0)
-	rows, err := s.db.Query(fmt.Sprintf(`
+	q := fmt.Sprintf(`
 		select
 			feed_id,
 			sum(case status when %d then 1 else 0 end),
 			sum(case status when %d then 1 else 0 end)
 		from items
-		group by feed_id
-	`, UNREAD, STARRED))
+	`, UNREAD, STARRED)
+	args := []any{}
+	if listId != nil {
+		q += `where feed_id in (select id from feeds where list_id = :list_id) `
+		args = append(args, sql.Named("list_id", *listId))
+	}
+	q += `group by feed_id`
+	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		log.Print(err)
 		return result

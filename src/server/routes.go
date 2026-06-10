@@ -7,7 +7,6 @@ import (
 	"log"
 	"net/http"
 	"path/filepath"
-	"reflect"
 	"strconv"
 	"strings"
 
@@ -44,18 +43,28 @@ func (s *Server) handler() http.Handler {
 	r.For("/manifest.json", s.handleManifest)
 	r.For("/static/*path", s.handleStatic)
 	r.For("/api/status", s.handleStatus)
-	r.For("/api/folders", s.handleFolderList)
-	r.For("/api/folders/:id", s.handleFolder)
-	r.For("/api/feeds", s.handleFeedList)
-	r.For("/api/feeds/refresh", s.handleFeedRefresh)
-	r.For("/api/feeds/errors", s.handleFeedErrors)
-	r.For("/api/feeds/:id/icon", s.handleFeedIcon)
-	r.For("/api/feeds/:id", s.handleFeed)
-	r.For("/api/items", s.handleItemList)
+
+	// List-scoped routes (the primary surface).
+	r.For("/api/lists", s.handleListIndex)
+	r.For("/api/lists/:slug", s.handleList)
+	r.For("/api/lists/:slug/sync", s.handleListSync)
+	r.For("/api/lists/:slug/folders", s.handleListFolders)
+	r.For("/api/lists/:slug/feeds", s.handleListFeeds)
+	r.For("/api/lists/:slug/feeds/errors", s.handleListFeedErrors)
+	r.For("/api/lists/:slug/items", s.handleListItems)
+	r.For("/api/lists/:slug/stats", s.handleListStats)
+	r.For("/api/lists/:slug/opml", s.handleListOPMLExport)
+
+	// Item-scoped routes (items are addressed by their global id).
 	r.For("/api/items/:id", s.handleItem)
+
+	// Folder state toggle (UI-only is_expanded).
+	r.For("/api/folders/:id", s.handleFolderState)
+
+	// Feed icon by id (caches across lists).
+	r.For("/api/feeds/:id/icon", s.handleFeedIcon)
+
 	r.For("/api/settings", s.handleSettings)
-	r.For("/opml/import", s.handleOPMLImport)
-	r.For("/opml/export", s.handleOPMLExport)
 	r.For("/page", s.handlePageCrawl)
 	r.For("/logout", s.handleLogout)
 	r.For("/fever/", s.handleFever)
@@ -71,7 +80,6 @@ func (s *Server) handleIndex(c *router.Context) {
 }
 
 func (s *Server) handleStatic(c *router.Context) {
-	// don't serve templates
 	dir, name := filepath.Split(c.Vars["path"])
 	if dir == "" && strings.HasSuffix(name, ".html") {
 		c.Out.WriteHeader(http.StatusNotFound)
@@ -106,66 +114,208 @@ func (s *Server) handleStatus(c *router.Context) {
 	})
 }
 
-func (s *Server) handleFolderList(c *router.Context) {
-	if c.Req.Method == "GET" {
-		list := s.db.ListFolders()
-		c.JSON(http.StatusOK, list)
-	} else if c.Req.Method == "POST" {
-		var body FolderCreateForm
-		if err := json.NewDecoder(c.Req.Body).Decode(&body); err != nil {
-			log.Print(err)
-			c.Out.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if len(body.Title) == 0 {
-			c.JSON(http.StatusBadRequest, map[string]string{"error": "Folder title missing."})
-			return
-		}
-		folder := s.db.CreateFolder(body.Title)
-		c.JSON(http.StatusCreated, folder)
-	} else {
+// requireList resolves the :slug path var to a stored list. Writes 404 and
+// returns nil if the list is unknown.
+func (s *Server) requireList(c *router.Context) *storage.List {
+	slug := c.Vars["slug"]
+	if slug == "" {
+		c.Out.WriteHeader(http.StatusBadRequest)
+		return nil
+	}
+	l := s.db.GetListBySlug(slug)
+	if l == nil {
+		c.Out.WriteHeader(http.StatusNotFound)
+		return nil
+	}
+	return l
+}
+
+func (s *Server) handleListIndex(c *router.Context) {
+	if c.Req.Method != "GET" {
 		c.Out.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	c.JSON(http.StatusOK, s.db.ListLists())
+}
+
+func (s *Server) handleList(c *router.Context) {
+	if c.Req.Method != "GET" {
+		c.Out.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if l := s.requireList(c); l != nil {
+		c.JSON(http.StatusOK, l)
 	}
 }
 
-func (s *Server) handleFolder(c *router.Context) {
+func (s *Server) handleListSync(c *router.Context) {
+	if c.Req.Method != "POST" {
+		c.Out.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	l := s.requireList(c)
+	if l == nil {
+		return
+	}
+	if s.syncMgr == nil {
+		c.JSON(http.StatusServiceUnavailable, map[string]string{"error": "sync manager not configured"})
+		return
+	}
+	go func() {
+		if err := s.syncMgr.SyncOne(l.Slug); err != nil {
+			log.Printf("sync(%s) (on-demand): %v", l.Slug, err)
+		}
+	}()
+	c.Out.WriteHeader(http.StatusAccepted)
+}
+
+func (s *Server) handleListFolders(c *router.Context) {
+	if c.Req.Method != "GET" {
+		c.Out.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	l := s.requireList(c)
+	if l == nil {
+		return
+	}
+	c.JSON(http.StatusOK, s.db.ListFoldersByList(l.Id))
+}
+
+func (s *Server) handleListFeeds(c *router.Context) {
+	if c.Req.Method != "GET" {
+		c.Out.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	l := s.requireList(c)
+	if l == nil {
+		return
+	}
+	c.JSON(http.StatusOK, s.db.ListFeedsByList(l.Id))
+}
+
+func (s *Server) handleListFeedErrors(c *router.Context) {
+	if c.Req.Method != "GET" {
+		c.Out.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	l := s.requireList(c)
+	if l == nil {
+		return
+	}
+	// GetFeedErrors returns errors keyed by feed_id across all lists; filter
+	// to those belonging to this list.
+	feedIds := make(map[int64]bool)
+	for _, f := range s.db.ListFeedsByList(l.Id) {
+		feedIds[f.Id] = true
+	}
+	all := s.db.GetFeedErrors()
+	out := make(map[int64]string, len(all))
+	for id, msg := range all {
+		if feedIds[id] {
+			out[id] = msg
+		}
+	}
+	c.JSON(http.StatusOK, out)
+}
+
+func (s *Server) handleListStats(c *router.Context) {
+	if c.Req.Method != "GET" {
+		c.Out.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	l := s.requireList(c)
+	if l == nil {
+		return
+	}
+	c.JSON(http.StatusOK, s.db.FeedStatsByList(l.Id))
+}
+
+func (s *Server) handleListItems(c *router.Context) {
+	l := s.requireList(c)
+	if l == nil {
+		return
+	}
+	listId := l.Id
+
+	if c.Req.Method == "GET" {
+		perPage := 20
+		query := c.Req.URL.Query()
+
+		filter := storage.ItemFilter{ListID: &listId}
+		if folderID, err := c.QueryInt64("folder_id"); err == nil {
+			filter.FolderID = &folderID
+		}
+		if feedID, err := c.QueryInt64("feed_id"); err == nil {
+			filter.FeedID = &feedID
+		}
+		if after, err := c.QueryInt64("after"); err == nil {
+			filter.After = &after
+		}
+		if status := query.Get("status"); len(status) != 0 {
+			statusValue := storage.StatusValues[status]
+			filter.Status = &statusValue
+		}
+		if search := query.Get("search"); len(search) != 0 {
+			filter.Search = &search
+		}
+		newestFirst := query.Get("oldest_first") != "true"
+
+		items := s.db.ListItems(filter, perPage+1, newestFirst, true)
+		hasMore := false
+		if len(items) == perPage+1 {
+			hasMore = true
+			items = items[:perPage]
+		}
+
+		for i, item := range items {
+			if item.Title == "" {
+				text := htmlutil.ExtractText(item.Content)
+				items[i].Title = htmlutil.TruncateText(text, 140)
+			}
+		}
+		c.JSON(http.StatusOK, map[string]any{
+			"list":     items,
+			"has_more": hasMore,
+		})
+		return
+	}
+	if c.Req.Method == "PUT" {
+		filter := storage.MarkFilter{ListID: &listId}
+		if folderID, err := c.QueryInt64("folder_id"); err == nil {
+			filter.FolderID = &folderID
+		}
+		if feedID, err := c.QueryInt64("feed_id"); err == nil {
+			filter.FeedID = &feedID
+		}
+		s.db.MarkItemsRead(filter)
+		c.Out.WriteHeader(http.StatusOK)
+		return
+	}
+	c.Out.WriteHeader(http.StatusMethodNotAllowed)
+}
+
+// handleFolderState handles the UI-only is_expanded toggle. Folder titles and
+// list membership are git-managed and cannot be edited via the API.
+func (s *Server) handleFolderState(c *router.Context) {
 	id, err := c.VarInt64("id")
 	if err != nil {
 		c.Out.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if c.Req.Method == "PUT" {
-		var body FolderUpdateForm
-		if err := json.NewDecoder(c.Req.Body).Decode(&body); err != nil {
-			log.Print(err)
-			c.Out.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if body.Title != nil {
-			s.db.RenameFolder(id, *body.Title)
-		}
-		if body.IsExpanded != nil {
-			s.db.ToggleFolderExpanded(id, *body.IsExpanded)
-		}
-		c.Out.WriteHeader(http.StatusOK)
-	} else if c.Req.Method == "DELETE" {
-		s.db.DeleteFolder(id)
-		c.Out.WriteHeader(http.StatusNoContent)
-	}
-}
-
-func (s *Server) handleFeedRefresh(c *router.Context) {
-	if c.Req.Method == "POST" {
-		s.worker.RefreshFeeds()
-		c.Out.WriteHeader(http.StatusOK)
-	} else {
+	if c.Req.Method != "PUT" {
 		c.Out.WriteHeader(http.StatusMethodNotAllowed)
+		return
 	}
-}
-
-func (s *Server) handleFeedErrors(c *router.Context) {
-	errors := s.db.GetFeedErrors()
-	c.JSON(http.StatusOK, errors)
+	var body FolderUpdateForm
+	if err := json.NewDecoder(c.Req.Body).Decode(&body); err != nil {
+		log.Print(err)
+		c.Out.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if body.IsExpanded != nil {
+		s.db.ToggleFolderExpanded(id, *body.IsExpanded)
+	}
+	c.Out.WriteHeader(http.StatusOK)
 }
 
 type feedicon struct {
@@ -219,102 +369,6 @@ func (s *Server) handleFeedIcon(c *router.Context) {
 	c.Out.Write(icon.bytes)
 }
 
-func (s *Server) handleFeedList(c *router.Context) {
-	if c.Req.Method == "GET" {
-		list := s.db.ListFeeds()
-		c.JSON(http.StatusOK, list)
-	} else if c.Req.Method == "POST" {
-		var form FeedCreateForm
-		if err := json.NewDecoder(c.Req.Body).Decode(&form); err != nil {
-			log.Print(err)
-			c.Out.WriteHeader(http.StatusBadRequest)
-			return
-		}
-
-		result, err := worker.DiscoverFeed(form.Url)
-		switch {
-		case err != nil:
-			log.Printf("Faild to discover feed for %s: %s", form.Url, err)
-			c.JSON(http.StatusOK, map[string]string{"status": "notfound"})
-		case len(result.Sources) > 0:
-			c.JSON(
-				http.StatusOK,
-				map[string]any{"status": "multiple", "choice": result.Sources},
-			)
-		case result.Feed != nil:
-			feed := s.db.CreateFeed(
-				result.Feed.Title,
-				"",
-				result.Feed.SiteURL,
-				result.FeedLink,
-				form.FolderID,
-			)
-			items := worker.ConvertItems(result.Feed.Items, *feed)
-			if len(items) > 0 {
-				s.db.CreateItems(items)
-				s.db.SyncSearch()
-			}
-			s.worker.FindFeedFavicon(*feed)
-
-			c.JSON(http.StatusOK, map[string]any{
-				"status": "success",
-				"feed":   feed,
-			})
-		default:
-			c.JSON(http.StatusOK, map[string]string{"status": "notfound"})
-		}
-	}
-}
-
-func (s *Server) handleFeed(c *router.Context) {
-	id, err := c.VarInt64("id")
-	if err != nil {
-		c.Out.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if c.Req.Method == "PUT" {
-		feed := s.db.GetFeed(id)
-		if feed == nil {
-			c.Out.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		body := make(map[string]any)
-		if err := json.NewDecoder(c.Req.Body).Decode(&body); err != nil {
-			log.Print(err)
-			c.Out.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		params := storage.UpdateFeedParams{}
-		if title, ok := body["title"]; ok {
-			if reflect.TypeOf(title).Kind() == reflect.String {
-				t := title.(string)
-				params.Title = &t
-			}
-		}
-		if f_id, ok := body["folder_id"]; ok {
-			if f_id == nil {
-				params.FolderID = storage.SetNullable[int64](nil)
-			} else if reflect.TypeOf(f_id).Kind() == reflect.Float64 {
-				folderId := int64(f_id.(float64))
-				params.FolderID = storage.SetNullable(&folderId)
-			}
-		}
-		if link, ok := body["feed_link"]; ok {
-			if reflect.TypeOf(link).Kind() == reflect.String {
-				l := link.(string)
-				params.FeedLink = &l
-			}
-		}
-		s.db.UpdateFeed(id, params)
-		c.Out.WriteHeader(http.StatusOK)
-	} else if c.Req.Method == "DELETE" {
-		s.db.DeleteFeed(id)
-		c.Out.WriteHeader(http.StatusNoContent)
-	} else {
-		c.Out.WriteHeader(http.StatusMethodNotAllowed)
-	}
-}
-
 func (s *Server) handleItem(c *router.Context) {
 	id, err := c.VarInt64("id")
 	if err != nil {
@@ -328,7 +382,6 @@ func (s *Server) handleItem(c *router.Context) {
 			return
 		}
 
-		// runtime fix for relative links
 		if !htmlutil.IsAPossibleLink(item.Link) {
 			if feed := s.db.GetFeed(item.FeedId); feed != nil {
 				item.Link = htmlutil.AbsoluteUrl(item.Link, feed.Link)
@@ -341,7 +394,9 @@ func (s *Server) handleItem(c *router.Context) {
 		}
 
 		c.JSON(http.StatusOK, item)
-	} else if c.Req.Method == "PUT" {
+		return
+	}
+	if c.Req.Method == "PUT" {
 		var body ItemUpdateForm
 		if err := json.NewDecoder(c.Req.Body).Decode(&body); err != nil {
 			log.Print(err)
@@ -352,72 +407,17 @@ func (s *Server) handleItem(c *router.Context) {
 			s.db.UpdateItemStatus(id, *body.Status)
 		}
 		c.Out.WriteHeader(http.StatusOK)
-	} else {
-		c.Out.WriteHeader(http.StatusMethodNotAllowed)
+		return
 	}
-}
-
-func (s *Server) handleItemList(c *router.Context) {
-	if c.Req.Method == "GET" {
-		perPage := 20
-		query := c.Req.URL.Query()
-
-		filter := storage.ItemFilter{}
-		if folderID, err := c.QueryInt64("folder_id"); err == nil {
-			filter.FolderID = &folderID
-		}
-		if feedID, err := c.QueryInt64("feed_id"); err == nil {
-			filter.FeedID = &feedID
-		}
-		if after, err := c.QueryInt64("after"); err == nil {
-			filter.After = &after
-		}
-		if status := query.Get("status"); len(status) != 0 {
-			statusValue := storage.StatusValues[status]
-			filter.Status = &statusValue
-		}
-		if search := query.Get("search"); len(search) != 0 {
-			filter.Search = &search
-		}
-		newestFirst := query.Get("oldest_first") != "true"
-
-		items := s.db.ListItems(filter, perPage+1, newestFirst, true)
-		hasMore := false
-		if len(items) == perPage+1 {
-			hasMore = true
-			items = items[:perPage]
-		}
-
-		for i, item := range items {
-			if item.Title == "" {
-				text := htmlutil.ExtractText(item.Content)
-				items[i].Title = htmlutil.TruncateText(text, 140)
-			}
-		}
-		c.JSON(http.StatusOK, map[string]any{
-			"list":     items,
-			"has_more": hasMore,
-		})
-	} else if c.Req.Method == "PUT" {
-		filter := storage.MarkFilter{}
-
-		if folderID, err := c.QueryInt64("folder_id"); err == nil {
-			filter.FolderID = &folderID
-		}
-		if feedID, err := c.QueryInt64("feed_id"); err == nil {
-			filter.FeedID = &feedID
-		}
-		s.db.MarkItemsRead(filter)
-		c.Out.WriteHeader(http.StatusOK)
-	} else {
-		c.Out.WriteHeader(http.StatusMethodNotAllowed)
-	}
+	c.Out.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (s *Server) handleSettings(c *router.Context) {
 	if c.Req.Method == "GET" {
 		c.JSON(http.StatusOK, s.db.GetSettings())
-	} else if c.Req.Method == "PUT" {
+		return
+	}
+	if c.Req.Method == "PUT" {
 		settings := make(map[string]any)
 		if err := json.NewDecoder(c.Req.Body).Decode(&settings); err != nil {
 			c.Out.WriteHeader(http.StatusBadRequest)
@@ -434,77 +434,52 @@ func (s *Server) handleSettings(c *router.Context) {
 	}
 }
 
-func (s *Server) handleOPMLImport(c *router.Context) {
-	if c.Req.Method == "POST" {
-		file, _, err := c.Req.FormFile("opml")
-		if err != nil {
-			log.Print(err)
-			return
-		}
-		doc, err := opml.Parse(file)
-		if err != nil {
-			log.Print(err)
-			c.Out.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		for _, f := range doc.Feeds {
-			s.db.CreateFeed(f.Title, "", f.SiteUrl, f.FeedUrl, nil)
-		}
-		for _, f := range doc.Folders {
-			folder := s.db.CreateFolder(f.Title)
-			for _, ff := range f.AllFeeds() {
-				s.db.CreateFeed(ff.Title, "", ff.SiteUrl, ff.FeedUrl, &folder.Id)
-			}
-		}
-
-		s.worker.FindFavicons()
-		s.worker.RefreshFeeds()
-
-		c.Out.WriteHeader(http.StatusOK)
-	} else {
+func (s *Server) handleListOPMLExport(c *router.Context) {
+	if c.Req.Method != "GET" {
 		c.Out.WriteHeader(http.StatusMethodNotAllowed)
+		return
 	}
-}
-
-func (s *Server) handleOPMLExport(c *router.Context) {
-	if c.Req.Method == "GET" {
-		c.Out.Header().Set("Content-Type", "application/xml; charset=utf-8")
-		c.Out.Header().Set("Content-Disposition", `attachment; filename="subscriptions.opml"`)
-
-		doc := opml.Folder{}
-
-		feedsByFolderID := make(map[int64][]*storage.Feed)
-		for _, feed := range s.db.ListFeeds() {
-			if feed.FolderId == nil {
-				doc.Feeds = append(doc.Feeds, opml.Feed{
-					Title:   feed.Title,
-					FeedUrl: feed.FeedLink,
-					SiteUrl: feed.Link,
-				})
-			} else {
-				id := *feed.FolderId
-				feedsByFolderID[id] = append(feedsByFolderID[id], &feed)
-			}
-		}
-
-		for _, folder := range s.db.ListFolders() {
-			folderFeeds := feedsByFolderID[folder.Id]
-			if len(folderFeeds) == 0 {
-				continue
-			}
-			opmlfolder := opml.Folder{Title: folder.Title}
-			for _, feed := range folderFeeds {
-				opmlfolder.Feeds = append(opmlfolder.Feeds, opml.Feed{
-					Title:   feed.Title,
-					FeedUrl: feed.FeedLink,
-					SiteUrl: feed.Link,
-				})
-			}
-			doc.Folders = append(doc.Folders, opmlfolder)
-		}
-
-		c.Out.Write([]byte(doc.OPML()))
+	l := s.requireList(c)
+	if l == nil {
+		return
 	}
+
+	c.Out.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	c.Out.Header().Set("Content-Disposition",
+		fmt.Sprintf(`attachment; filename="%s.opml"`, l.Slug))
+
+	doc := opml.Folder{Title: l.Title}
+	feedsByFolderID := make(map[int64][]*storage.Feed)
+	for _, feed := range s.db.ListFeedsByList(l.Id) {
+		if feed.FolderId == nil {
+			f := feed
+			doc.Feeds = append(doc.Feeds, opml.Feed{
+				Title:   f.Title,
+				FeedUrl: f.FeedLink,
+				SiteUrl: f.Link,
+			})
+		} else {
+			id := *feed.FolderId
+			f := feed
+			feedsByFolderID[id] = append(feedsByFolderID[id], &f)
+		}
+	}
+	for _, folder := range s.db.ListFoldersByList(l.Id) {
+		folderFeeds := feedsByFolderID[folder.Id]
+		if len(folderFeeds) == 0 {
+			continue
+		}
+		opmlfolder := opml.Folder{Title: folder.Title}
+		for _, feed := range folderFeeds {
+			opmlfolder.Feeds = append(opmlfolder.Feeds, opml.Feed{
+				Title:   feed.Title,
+				FeedUrl: feed.FeedLink,
+				SiteUrl: feed.Link,
+			})
+		}
+		doc.Folders = append(doc.Folders, opmlfolder)
+	}
+	c.Out.Write([]byte(doc.OPML()))
 }
 
 func (s *Server) handlePageCrawl(c *router.Context) {

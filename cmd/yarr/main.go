@@ -7,12 +7,15 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/nkanaev/yarr/src/platform"
 	"github.com/nkanaev/yarr/src/server"
 	"github.com/nkanaev/yarr/src/storage"
+	syncpkg "github.com/nkanaev/yarr/src/sync"
 	"github.com/nkanaev/yarr/src/worker"
 )
 
@@ -48,6 +51,7 @@ func main() {
 	platform.FixConsoleIfNeeded()
 
 	var addr, db, authfile, auth, certfile, keyfile, basepath, logfile string
+	var listsfile, cachedir string
 	var ver, open bool
 
 	flag.CommandLine.SetOutput(os.Stdout)
@@ -68,6 +72,8 @@ func main() {
 	flag.StringVar(&keyfile, "key-file", opt("YARR_KEYFILE", ""), "`path` to key file for https")
 	flag.StringVar(&db, "db", opt("YARR_DB", ""), "storage file `path`")
 	flag.StringVar(&logfile, "log-file", opt("YARR_LOGFILE", ""), "`path` to log file to use instead of stdout")
+	flag.StringVar(&listsfile, "lists-file", opt("YARR_LISTS", ""), "`path` to TOML config declaring git-backed feed lists")
+	flag.StringVar(&cachedir, "cache-dir", opt("YARR_CACHE", ""), "`path` for git mirror cache (defaults to <config-dir>/cache)")
 	flag.BoolVar(&ver, "version", false, "print application version")
 	flag.BoolVar(&open, "open", false, "open the server in browser")
 	flag.Parse()
@@ -93,17 +99,22 @@ func main() {
 		log.Fatal("Cannot open ", addr, " in browser")
 	}
 
-	if db == "" {
-		configPath, err := os.UserConfigDir()
+	var configDir string
+	if db == "" || cachedir == "" {
+		userCfg, err := os.UserConfigDir()
 		if err != nil {
 			log.Fatal("Failed to get config dir: ", err)
 		}
-
-		storagePath := filepath.Join(configPath, "yarr")
-		if err := os.MkdirAll(storagePath, 0755); err != nil {
+		configDir = filepath.Join(userCfg, "yarr")
+		if err := os.MkdirAll(configDir, 0755); err != nil {
 			log.Fatal("Failed to create app config dir: ", err)
 		}
-		db = filepath.Join(storagePath, "storage.db")
+	}
+	if db == "" {
+		db = filepath.Join(configDir, "storage.db")
+	}
+	if cachedir == "" {
+		cachedir = filepath.Join(configDir, "cache")
 	}
 
 	log.Printf("using db file %s", db)
@@ -151,6 +162,25 @@ func main() {
 	if username != "" && password != "" {
 		srv.Username = username
 		srv.Password = password
+	}
+
+	if listsfile != "" {
+		mgr := syncpkg.NewManager(store, srv.Worker(), listsfile, cachedir)
+		if err := mgr.Reload(); err != nil {
+			log.Fatal("Failed to load lists config: ", err)
+		}
+		srv.SetSyncManager(mgr)
+
+		hup := make(chan os.Signal, 1)
+		signal.Notify(hup, syscall.SIGHUP)
+		go func() {
+			for range hup {
+				log.Print("SIGHUP: reloading lists config")
+				if err := mgr.Reload(); err != nil {
+					log.Printf("reload failed: %v", err)
+				}
+			}
+		}()
 	}
 
 	log.Printf("starting server at %s", srv.GetAddr())

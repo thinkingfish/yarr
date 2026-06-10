@@ -7,7 +7,6 @@ function scrollto(target, scroll) {
   var targetRect = target.getBoundingClientRect()
   var scrollRect = scroll.getBoundingClientRect()
 
-  // target
   var relativeOffset = targetRect.y - scrollRect.y
   var absoluteOffset = relativeOffset + scroll.scrollTop
 
@@ -206,26 +205,22 @@ Vue.use(i18n)
 
 var vm = new Vue({
   created: function() {
-    this.refreshStats()
-      .then(this.refreshFeeds.bind(this))
-      .then(this.refreshItems.bind(this, false))
-
-    api.feeds.list_errors().then(function(errors) {
-      vm.feed_errors = errors
-    })
+    this.bootstrap()
     this.updateMetaTheme(app.settings.theme_name)
     this.$setLang(app.settings.language)
   },
   data: function() {
     var s = app.settings
     return {
+      'lists': [],
+      'listSelected': s.list || '',
+      'listInfo': null,
+      'listSyncing': false,
       'filterSelected': s.filter,
       'folders': [],
       'feeds': [],
       'feedSelected': s.feed,
       'feedListWidth': s.feed_list_width || 300,
-      'feedNewChoice': [],
-      'feedNewChoiceSelected': '',
       'items': [],
       'itemsHasMore': true,
       'itemSelected': null,
@@ -242,7 +237,6 @@ var vm = new Vue({
       'settings': '',
       'loading': {
         'feeds': 0,
-        'newfeed': false,
         'items': false,
         'readability': false,
       },
@@ -370,15 +364,24 @@ var vm = new Vue({
       }, 500),
     },
     'filterSelected': function(newVal, oldVal) {
-      if (oldVal === undefined) return  // do nothing, initial setup
+      if (oldVal === undefined) return  // initial setup
       this.itemSelected = null
       this.items = []
       this.itemsHasMore = true
       api.settings.update({filter: newVal}).then(this.refreshItems.bind(this, false))
       this.computeStats()
     },
+    'listSelected': function(newVal, oldVal) {
+      if (oldVal === undefined) return  // initial setup; bootstrap drives the first load
+      this.feedSelected = ''
+      this.itemSelected = null
+      this.items = []
+      this.itemsHasMore = true
+      api.settings.update({list: newVal})
+      this.loadSelectedList()
+    },
     'feedSelected': function(newVal, oldVal) {
-      if (oldVal === undefined) return  // do nothing, initial setup
+      if (oldVal === undefined) return  // initial setup
       this.itemSelected = null
       this.items = []
       this.itemsHasMore = true
@@ -397,7 +400,8 @@ var vm = new Vue({
         this.itemSelectedDetails = item
         if (this.itemSelectedDetails.status == 'unread') {
           api.items.update(this.itemSelectedDetails.id, {status: 'read'}).then(function() {
-            this.feedStats[this.itemSelectedDetails.feed_id].unread -= 1
+            if (this.feedStats[this.itemSelectedDetails.feed_id])
+              this.feedStats[this.itemSelectedDetails.feed_id].unread -= 1
             var itemInList = this.items.find(function(i) { return i.id == item.id })
             if (itemInList) itemInList.status = 'read'
             this.itemSelectedDetails.status = 'read'
@@ -409,19 +413,19 @@ var vm = new Vue({
       this.refreshItems()
     }, 500),
     'itemSortNewestFirst': function(newVal, oldVal) {
-      if (oldVal === undefined) return  // do nothing, initial setup
+      if (oldVal === undefined) return
       api.settings.update({sort_newest_first: newVal}).then(vm.refreshItems.bind(this, false))
     },
     'feedListWidth': debounce(function(newVal, oldVal) {
-      if (oldVal === undefined) return  // do nothing, initial setup
+      if (oldVal === undefined) return
       api.settings.update({feed_list_width: newVal})
     }, 1000),
     'itemListWidth': debounce(function(newVal, oldVal) {
-      if (oldVal === undefined) return  // do nothing, initial setup
+      if (oldVal === undefined) return
       api.settings.update({item_list_width: newVal})
     }, 1000),
     'refreshRate': function(newVal, oldVal) {
-      if (oldVal === undefined) return  // do nothing, initial setup
+      if (oldVal === undefined) return
       api.settings.update({refresh_rate: newVal})
     },
   },
@@ -429,22 +433,50 @@ var vm = new Vue({
     updateMetaTheme: function(theme) {
       document.querySelector("meta[name='theme-color']").content = this.themeColors[theme]
     },
+    bootstrap: function() {
+      var self = this
+      return api.lists.list().then(function(lists) {
+        self.lists = lists
+        if (lists.length === 0) {
+          // No lists configured — leave the UI in its empty state.
+          return
+        }
+        var have = lists.find(function(l) { return l.slug === self.listSelected })
+        if (!have) self.listSelected = lists[0].slug
+        return self.loadSelectedList()
+      })
+    },
+    loadSelectedList: function() {
+      var self = this
+      if (!this.listSelected) return Promise.resolve()
+      // Refresh the metadata of the active list (for last_sync_at, error).
+      var infoP = api.lists.get(this.listSelected).then(function(l) { self.listInfo = l })
+      var folderP = api.lists.folders(this.listSelected).then(function(v) { self.folders = v })
+      var feedP = api.lists.feeds(this.listSelected).then(function(v) { self.feeds = v })
+      var statsP = api.lists.stats(this.listSelected).then(function(stats) {
+        self.feedStats = stats.reduce(function(acc, s) { acc[s.feed_id] = s; return acc }, {})
+      })
+      var errP = api.lists.feed_errors(this.listSelected).then(function(e) { self.feed_errors = e })
+
+      return Promise.all([infoP, folderP, feedP, statsP, errP]).then(function() {
+        return self.refreshItems(false)
+      })
+    },
     refreshStats: function(loopMode) {
+      var self = this
+      if (!this.listSelected) return Promise.resolve()
       return api.status().then(function(data) {
         if (loopMode && !vm.itemSelected) vm.refreshItems()
-
         vm.loading.feeds = data.running
         if (data.running) {
           setTimeout(vm.refreshStats.bind(vm, true), 500)
         }
-        vm.feedStats = data.stats.reduce(function(acc, stat) {
-          acc[stat.feed_id] = stat
-          return acc
-        }, {})
-
-        api.feeds.list_errors().then(function(errors) {
-          vm.feed_errors = errors
-        })
+        return Promise.all([
+          api.lists.stats(self.listSelected).then(function(stats) {
+            vm.feedStats = stats.reduce(function(acc, s) { acc[s.feed_id] = s; return acc }, {})
+          }),
+          api.lists.feed_errors(self.listSelected).then(function(e) { vm.feed_errors = e }),
+        ])
       })
     },
     getItemsQuery: function() {
@@ -470,19 +502,11 @@ var vm = new Vue({
       }
       return query
     },
-    refreshFeeds: function() {
-      return Promise
-        .all([api.folders.list(), api.feeds.list()])
-        .then(function(values) {
-          vm.folders = values[0]
-          vm.feeds = values[1]
-        })
-    },
     refreshItems: function(loadMore = false) {
-      if (this.feedSelected === null) {
+      if (!this.listSelected || this.feedSelected === null) {
         vm.items = []
         vm.itemsHasMore = false
-        return
+        return Promise.resolve()
       }
 
       var query = this.getItemsQuery()
@@ -491,7 +515,7 @@ var vm = new Vue({
       }
 
       this.loading.items = true
-      return api.items.list(query).then(function(data) {
+      return api.lists.items(this.listSelected, query).then(function(data) {
         if (loadMore) {
           vm.items = vm.items.concat(data.list)
         } else {
@@ -500,7 +524,6 @@ var vm = new Vue({
         vm.itemsHasMore = data.has_more
         vm.loading.items = false
 
-        // load more if there's some space left at the bottom of the item list.
         vm.$nextTick(function() {
           if (vm.itemsHasMore && !vm.loading.items && vm.itemListCloseToBottom()) {
             vm.refreshItems(true)
@@ -509,16 +532,14 @@ var vm = new Vue({
       })
     },
     itemListCloseToBottom: function() {
-      // approx. vertical space at the bottom of the list (loading el & paddings) when 1rem = 16px
       var bottomSpace = 70
       var scale = (parseFloat(getComputedStyle(document.documentElement).fontSize) || 16) / 16
 
       var el = this.$refs.itemlist
+      if (!el) return false
+      if (el.scrollHeight === 0) return false
 
-      if (el.scrollHeight === 0) return false  // element is invisible (responsive design)
-
-      var closeToBottom = (el.scrollHeight - el.scrollTop - el.offsetHeight) < bottomSpace * scale
-      return closeToBottom
+      return (el.scrollHeight - el.scrollTop - el.offsetHeight) < bottomSpace * scale
     },
     loadMoreItems: function(event, el) {
       if (!this.itemsHasMore) return
@@ -527,10 +548,10 @@ var vm = new Vue({
       if (this.itemSelected && this.itemSelected === this.items[this.items.length - 1].id) return this.refreshItems(true)
     },
     markItemsRead: function() {
+      if (!this.listSelected) return
       var query = this.getItemsQuery()
-      api.items.mark_read(query).then(function() {
+      api.lists.mark_read(this.listSelected, query).then(function() {
         vm.items = []
-        vm.itemsPage = {'cur': 1, 'num': 1}
         vm.itemSelected = null
         vm.itemsHasMore = false
         vm.refreshStats()
@@ -547,114 +568,13 @@ var vm = new Vue({
       }
       return new Date(datestr).toLocaleDateString(undefined, options)
     },
-    moveFeed: function(feed, folder) {
-      var folder_id = folder ? folder.id : null
-      api.feeds.update(feed.id, {folder_id: folder_id}).then(function() {
-        feed.folder_id = folder_id
-        vm.refreshStats()
-      })
-    },
-    moveFeedToNewFolder: function(feed) {
-      var title = prompt('Enter folder name:')
-      if (!title) return
-      api.folders.create({'title': title}).then(function(folder) {
-        api.feeds.update(feed.id, {folder_id: folder.id}).then(function() {
-          vm.refreshFeeds().then(function() {
-            vm.refreshStats()
-          })
-        })
-      })
-    },
-    createNewFeedFolder: function() {
-      var title = prompt('Enter folder name:')
-      if (!title) return
-      api.folders.create({'title': title}).then(function(result) {
-        vm.refreshFeeds().then(function() {
-          vm.$nextTick(function() {
-            if (vm.$refs.newFeedFolder) {
-              vm.$refs.newFeedFolder.value = result.id
-            }
-          })
-        })
-      })
-    },
-    renameFolder: function(folder) {
-      var newTitle = prompt('Enter new title', folder.title)
-      if (newTitle) {
-        api.folders.update(folder.id, {title: newTitle}).then(function() {
-          folder.title = newTitle
-          this.folders.sort(function(a, b) {
-            return a.title.localeCompare(b.title)
-          })
-        }.bind(this))
-      }
-    },
-    deleteFolder: function(folder) {
-      if (confirm('Are you sure you want to delete ' + folder.title + '?')) {
-        api.folders.delete(folder.id).then(function() {
-          vm.feedSelected = null
-          vm.refreshStats()
-          vm.refreshFeeds()
-        })
-      }
-    },
-    updateFeedLink: function(feed) {
-      var newLink = prompt('Enter feed link', feed.feed_link)
-      if (newLink) {
-        api.feeds.update(feed.id, {feed_link: newLink}).then(function() {
-          feed.feed_link = newLink
-        })
-      }
-    },
-    renameFeed: function(feed) {
-      var newTitle = prompt('Enter new title', feed.title)
-      if (newTitle) {
-        api.feeds.update(feed.id, {title: newTitle}).then(function() {
-          feed.title = newTitle
-        })
-      }
-    },
-    deleteFeed: function(feed) {
-      if (confirm('Are you sure you want to delete ' + feed.title + '?')) {
-        api.feeds.delete(feed.id).then(function() {
-          vm.feedSelected = null
-          vm.refreshStats()
-          vm.refreshFeeds()
-        })
-      }
-    },
-    createFeed: function(event) {
-      var form = event.target
-      var data = {
-        url: form.querySelector('input[name=url]').value,
-        folder_id: parseInt(form.querySelector('select[name=folder_id]').value) || null,
-      }
-      if (this.feedNewChoiceSelected) {
-        data.url = this.feedNewChoiceSelected
-      }
-      this.loading.newfeed = true
-      api.feeds.create(data).then(function(result) {
-        if (result.status === 'success') {
-          vm.refreshFeeds()
-          vm.refreshStats()
-          vm.settings = ''
-          vm.feedSelected = 'feed:' + result.feed.id
-        } else if (result.status === 'multiple') {
-          vm.feedNewChoice = result.choice
-          vm.feedNewChoiceSelected = result.choice[0].url
-        } else {
-          alert('No feeds found at the given url.')
-        }
-        vm.loading.newfeed = false
-      })
-    },
     toggleItemStatus: function(item, targetstatus, fallbackstatus) {
       var oldstatus = item.status
       var newstatus = item.status !== targetstatus ? targetstatus : fallbackstatus
 
       var updateStats = function(status, incr) {
         if ((status == 'unread') || (status == 'starred')) {
-          this.feedStats[item.feed_id][status] += incr
+          if (this.feedStats[item.feed_id]) this.feedStats[item.feed_id][status] += incr
         }
       }.bind(this)
 
@@ -672,16 +592,6 @@ var vm = new Vue({
     },
     toggleItemRead: function(item) {
       this.toggleItemStatus(item, 'unread', 'read')
-    },
-    importOPML: function(event) {
-      var input = event.target
-      var form = document.querySelector('#opml-import-form')
-      this.$refs.menuDropdown.hide()
-      api.upload_opml(form).then(function() {
-        input.value = ''
-        vm.refreshFeeds()
-        vm.refreshStats()
-      })
     },
     logout: function() {
       api.logout().then(function() {
@@ -705,11 +615,6 @@ var vm = new Vue({
     },
     showSettings: function(settings) {
       this.settings = settings
-
-      if (settings === 'create') {
-        vm.feedNewChoice = []
-        vm.feedNewChoiceSelected = ''
-      }
     },
     resizeFeedList: function(width) {
       this.feedListWidth = Math.min(Math.max(200, width), 700)
@@ -717,17 +622,29 @@ var vm = new Vue({
     resizeItemList: function(width) {
       this.itemListWidth = Math.min(Math.max(200, width), 700)
     },
-    resetFeedChoice: function() {
-      this.feedNewChoice = []
-      this.feedNewChoiceSelected = ''
-    },
     incrFont: function(x) {
       this.theme.size = +(this.theme.size + (0.1 * x)).toFixed(1)
     },
-    fetchAllFeeds: function() {
-      if (this.loading.feeds) return
-      api.feeds.refresh().then(function() {
-        vm.refreshStats()
+    syncList: function() {
+      if (!this.listSelected || this.listSyncing) return
+      this.listSyncing = true
+      var self = this
+      api.lists.sync(this.listSelected).then(function() {
+        // Poll until last_sync_at advances or 30 seconds pass.
+        var startedAt = self.listInfo ? self.listInfo.last_sync_at : null
+        var deadline = Date.now() + 30000
+        var poll = function() {
+          api.lists.get(self.listSelected).then(function(info) {
+            if (info.last_sync_at !== startedAt || Date.now() >= deadline) {
+              self.listInfo = info
+              self.listSyncing = false
+              self.loadSelectedList()
+              return
+            }
+            setTimeout(poll, 1000)
+          })
+        }
+        setTimeout(poll, 800)
       })
     },
     computeStats: function() {
@@ -758,11 +675,9 @@ var vm = new Vue({
       this.filteredFolderStats = statsFolders
       this.filteredTotalStats = statsTotal
     },
-    // navigation helper, navigate relative to selected item
     navigateToItem: function(relativePosition) {
       let vm = this
       if (vm.itemSelected == null) {
-        // if no item is selected, select first
         if (vm.items.length !== 0) vm.itemSelected = vm.items[0].id
         return
       }
@@ -780,16 +695,12 @@ var vm = new Vue({
 
       vm.$nextTick(function() {
         var scroll = document.querySelector('#item-list-scroll')
-
         var handle = scroll.querySelector('input[type=radio]:checked')
         var target = handle && handle.parentElement
-
         if (target && scroll) scrollto(target, scroll)
-
         vm.loadMoreItems()
       })
     },
-    // navigation helper, navigate relative to selected feed
     navigateToFeed: function(relativePosition) {
       let vm = this
       const navigationList = this.foldersWithFeeds
@@ -819,10 +730,8 @@ var vm = new Vue({
 
       vm.$nextTick(function() {
         var scroll = document.querySelector('#feed-list-scroll')
-
         var handle = scroll.querySelector('input[type=radio]:checked')
         var target = handle && handle.parentElement
-
         if (target && scroll) scrollto(target, scroll)
       })
     },
@@ -848,7 +757,16 @@ var vm = new Vue({
       this.$setLang(lang)
       this.language = lang
       api.settings.update({language: lang})
-    }
+    },
+    listSyncStatusText: function() {
+      if (!this.listInfo) return ''
+      if (this.listSyncing) return this.$t ? this.$t('syncing') : 'syncing…'
+      if (this.listInfo.last_sync_error) return 'error: ' + this.listInfo.last_sync_error
+      if (this.listInfo.last_sync_at) {
+        return 'synced ' + dateRepr(new Date(this.listInfo.last_sync_at)) + ' ago'
+      }
+      return 'never synced'
+    },
   }
 })
 
